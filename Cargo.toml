@@ -1,6 +1,6 @@
 [package]
 name = "file-tui"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.92.0"
 description = "A Dolphin-like file manager for kitty"
@@ -33,6 +33,10 @@ md5 = "0.8.0"
 png = "0.18"
 unicode-width = "0.2"
 base64 = "0.22"
+jpeg-decoder = "0.3"
 zip = { version = "9.3.0", default-features = false, features = ["deflate"] }
 flate2 = "1.1.10"
 toml_edit = "0.22"
+mtp-rs = "0.38.0"
+futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
+bytes = "1"

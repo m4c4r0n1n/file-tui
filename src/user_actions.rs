@@ -104,11 +104,25 @@ impl ActionGroup {
     }
 }
 
+/// A command with the quotes around a quoted placeholder ("%f", '%F')
+/// dropped: each path is put in quoted already, and inside double quotes
+/// its own quotes became part of the name, with `$(...)` in a file name run
+/// by the shell.
+fn unquoted_placeholders(cmd: &str) -> String {
+    let mut out = cmd.to_string();
+    for quote in ['"', '\''] {
+        for code in ["%f", "%F", "%u", "%U", "%d"] {
+            out = out.replace(&format!("{quote}{code}{quote}"), code);
+        }
+    }
+    out
+}
+
 /// Run `action` against `paths`, from `cwd`.
 pub fn run(action: &UserAction, paths: &[PathBuf], cwd: &Path) {
     let quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
     let all = paths.iter().map(|p| quote(p)).collect::<Vec<_>>().join(" ");
-    let cmd = &action.command;
+    let cmd = &unquoted_placeholders(&action.command);
     let per_file = cmd.contains("%f") || cmd.contains("%u");
 
     let expand = |file: &Path| {
@@ -320,6 +334,11 @@ pub fn kdeconnect_share(device: &KdeConnectDevice, paths: &[PathBuf]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_placeholders_lose_their_quotes() {
+        assert_eq!(unquoted_placeholders(r#"convert "%f" -o '%d'/out "%s""#), r#"convert %f -o %d/out "%s""#);
+    }
 
     #[test]
     fn parses_service_menu() {

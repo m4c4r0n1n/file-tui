@@ -1,4 +1,5 @@
 pub mod generator;
+mod jpeg_dc;
 
 use std::{
     collections::HashSet,
@@ -27,7 +28,8 @@ pub enum Priority {
     Visible,
     /// Just past the screen, for scrolling.
     Ahead,
-    /// In a folder on screen, for opening it; made for the disk cache only.
+    /// Further off in this folder, or in a folder on screen for opening
+    /// it; made for the disk cache only.
     Depth,
 }
 
@@ -54,6 +56,8 @@ type ProtoKey = (PathBuf, u16, u16, Option<(u8, u8, u8)>, bool);
 pub struct ThumbCache {
     images: LruCache<PathBuf, image::DynamicImage>,
     protocols: LruCache<ProtoKey, StatefulProtocol>,
+    /// The same for kitty (see `icons::stage`).
+    staged: crate::icons::stage::Stage,
     shared: Shared,
     rx_image: mpsc::Receiver<ThumbReady>,
     /// Queued or being made.
@@ -122,7 +126,8 @@ impl ThumbCache {
         Self {
             // A few screens' worth: what's shown plus what's ahead
             images: LruCache::new(NonZeroUsize::new(600).unwrap()),
-            protocols: LruCache::new(NonZeroUsize::new(200).unwrap()),
+            protocols: LruCache::new(NonZeroUsize::new(300).unwrap()),
+            staged: crate::icons::stage::Stage::new(300),
             shared,
             rx_image,
             pending: HashSet::new(),
@@ -135,7 +140,13 @@ impl ThumbCache {
 
     /// Whether thumbnails on screen are still being made.
     pub fn loading(&self) -> bool {
-        !self.pending_visible.is_empty()
+        !self.pending_visible.is_empty() || self.staged.busy()
+    }
+
+    /// Show an icon for this path instead of a thumbnail (a file in an
+    /// archive, which isn't on disk to read).
+    pub fn skip(&mut self, path: &Path) {
+        self.failed.insert(path.to_path_buf());
     }
 
     /// Whether making a thumbnail for this path already failed.
@@ -226,6 +237,12 @@ impl ThumbCache {
         self.protocols.get_mut(&key)
     }
 
+    /// The item's thumbnail for kitty (see `icons::stage::Stage::get`).
+    pub fn staged(&mut self, font: ratatui_image::FontSize, path: &Path, cols: u16, rows: u16, dim: bool, later: bool) -> crate::icons::stage::Look<'_> {
+        let images = &mut self.images;
+        self.staged.get((path.to_path_buf(), cols, rows, dim), later, font, GRID_FIT, || images.get(path).map(|i| std::sync::Arc::new(i.clone())))
+    }
+
     pub fn invalidate(&mut self, path: &Path) {
         let keys: Vec<ProtoKey> = self.protocols.iter()
             .filter(|(k, _)| k.0 == path)
@@ -234,10 +251,12 @@ impl ThumbCache {
         for k in keys {
             self.protocols.pop(&k);
         }
+        self.staged.invalidate(path);
     }
 
     pub fn clear_protocols(&mut self) {
         self.protocols.clear();
+        self.staged.clear();
     }
 }
 
@@ -293,6 +312,19 @@ fn is_thumb_valid(thumb_path: &Path, source_mtime: Option<u64>) -> bool {
     }
 }
 
+/// One of our photo thumbnails from before they followed EXIF orientation
+/// (they may be sideways): made again. Other apps' always followed it.
+fn sideways_ours(thumb_path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(thumb_path) else { return false; };
+    let Ok(reader) = png::Decoder::new(std::io::BufReader::new(file)).read_info() else { return false; };
+    let texts = &reader.info().uncompressed_latin1_text;
+    let has = |k: &str, v: Option<&str>| texts.iter().any(|t| t.keyword == k && v.is_none_or(|v| t.text == v));
+    has("Software", Some("file-tui")) && !has(UPRIGHT_TAG, None)
+}
+
+/// Marks our thumbnails made the way up EXIF orientation says.
+const UPRIGHT_TAG: &str = "X-FileTui::Upright";
+
 /// Save as PNG with the spec's Thumb::URI / Thumb::MTime tags so other
 /// thumbnail consumers (Dolphin, Nautilus) accept and reuse it.
 fn save_thumb(img: &image::DynamicImage, out: &Path, uri: &str, mtime: Option<u64>) -> anyhow::Result<()> {
@@ -306,6 +338,7 @@ fn save_thumb(img: &image::DynamicImage, out: &Path, uri: &str, mtime: Option<u6
         enc.add_text_chunk("Thumb::MTime".into(), m.to_string())?;
     }
     enc.add_text_chunk("Software".into(), "file-tui".into())?;
+    enc.add_text_chunk(UPRIGHT_TAG.into(), "1".into())?;
     enc.write_header()?.write_image_data(rgba.as_raw())?;
     Ok(())
 }
@@ -384,6 +417,11 @@ impl Previews {
 }
 
 pub(crate) fn generate_or_load_thumb(path: &Path, mime_type: &str) -> anyhow::Result<image::DynamicImage> {
+    // On a phone: the thumbnail it made itself, nothing cached on disk
+    if crate::phone::is_phone(path) {
+        let bytes = crate::phone::thumbnail(path).map_err(anyhow::Error::msg)?;
+        return generator::image_from_memory(&bytes);
+    }
     let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let uri = file_uri(&abs);
     let name = format!("{:x}.png", md5::compute(uri.as_bytes()));
@@ -395,9 +433,11 @@ pub(crate) fn generate_or_load_thumb(path: &Path, mime_type: &str) -> anyhow::Re
     }
 
     // Reuse any valid thumbnail another app (or we) already made, any size
+    let photo = mime_type.starts_with("image/") && !mime_type.starts_with("image/svg");
     for dir in SIZE_DIRS {
         let candidate = root.join(dir).join(&name);
         if is_thumb_valid(&candidate, src_mtime)
+            && !(photo && sideways_ours(&candidate))
             && let Ok(img) = image::open(&candidate)
         {
             return Ok(img);

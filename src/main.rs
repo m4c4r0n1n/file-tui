@@ -21,6 +21,8 @@ mod search;
 mod thumbs;
 mod ui;
 mod user_actions;
+mod phone;
+mod vfs;
 
 use std::{io::Write, sync::mpsc, time::Duration};
 
@@ -116,6 +118,11 @@ fn main() -> anyhow::Result<()> {
         picker.font_size()
     );
 
+    if picker.protocol_type() == ratatui_image::picker::ProtocolType::Kitty {
+        ui::kitty::clean_stale_shm();
+        ui::kitty::probe_shared_memory();
+    }
+
     // Background event channels
     let (dir_tx, dir_rx) = mpsc::channel();
     let (mount_tx, mount_rx) = mpsc::channel();
@@ -133,6 +140,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     let text_only = text_flag || config.text_only || picker.protocol_type() == ProtocolType::Halfblocks;
+    std::thread::spawn(vfs::clean_up);
     let mut app = App::new(picker, config, dir_rx, mount_rx)?;
     if text_only {
         app.toggle_text_mode();
@@ -180,6 +188,7 @@ fn main() -> anyhow::Result<()> {
     // Persist config and per-dir view state
     let _ = build_config(&app).save();
     app.dirstates.save();
+    vfs::clean_up();
 
     if let Some(e) = config_err {
         eprintln!("file-tui: config not loaded or saved: {e:#}");
@@ -274,6 +283,10 @@ fn run(
             // Clean up Kitty placements for images that vanished or changed
             // this frame (occluded by overlays, scrolled away, dir changed, ...)
             let (deletions, delete_all) = app.kitty_frame_diff();
+            if is_kitty && !app.kitty_free.is_empty() {
+                let mut out = std::io::stdout().lock();
+                let _ = ui::kitty::free_images(&mut out, &std::mem::take(&mut app.kitty_free));
+            }
             if is_kitty && (delete_all || !deletions.is_empty()) {
                 let mut out = std::io::stdout().lock();
                 if delete_all {

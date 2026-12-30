@@ -10,7 +10,7 @@ use ratatui_image::{StatefulImage, picker::ProtocolType};
 
 use crate::app::App;
 use crate::events::{ClipOp, DragState};
-use crate::ui::{kitty, theme::{self, rgb}};
+use crate::ui::theme::{self, rgb};
 
 
 /// Inset a content pane for a grid of `cell_w`-wide cells: at least one
@@ -271,8 +271,8 @@ fn draw_cell(buf: &mut Buffer, app: &mut App, entry_idx: usize, cell_rect: Rect,
             && c.paths.contains(&app.listing.entries[entry_idx].path))
         .unwrap_or(false);
 
-    // The icon image is composited onto the same bg color, so the
-    // highlight runs behind the icon as one full-cell rectangle.
+    // The highlight runs behind the icon as one full-cell rectangle (the
+    // image is composited onto its color where images can't be blended)
     let cell_bg: Option<(u8, u8, u8)> = if is_selected {
         Some(theme::get().selection)
     } else if is_drag_target {
@@ -357,8 +357,45 @@ pub(crate) fn render_cell_image(
     };
     let (cols, rows) = (image_rect.width, image_rect.height);
     let dim = app.is_cut(&entry_path);
+    // Kitty blends images over the cells under them, so the highlight shows
+    // through as it is: one image per item. Baked in, every hover was a new
+    // image to send (a big one for a photo), and moving across a folder of
+    // thumbnails sent them in bursts that briefly blanked the window
+    let cell_bg = bg;
+    let bg = if app.picker.protocol_type() == ProtocolType::Kitty { None } else { bg };
 
-    let drew = !app.text_mode && {
+    let drew = if app.text_mode {
+        false
+    } else if app.picker.protocol_type() == ProtocolType::Kitty {
+        use crate::icons::stage::Look;
+        let font = app.picker.font_size();
+        // Scrolling: made ready off this thread, shown a frame later
+        let later = app.view_mode == crate::app::ViewMode::Icons && (app.scroll_target - app.scroll_pos).abs() >= 0.5;
+        let look = if is_media {
+            app.thumb_cache.staged(font, &entry_path, cols, rows, dim, later)
+        } else {
+            app.icon_cache.staged(font, &entry_path, cols, rows, dim, later)
+        };
+        match look {
+            Look::Ready(staged) => {
+                Clear.render(icon_rect, buf);
+                if let Some(c) = cell_bg {
+                    Block::default().style(Style::default().bg(rgb(c))).render(icon_rect, buf);
+                }
+                let (id, bytes) = (staged.id, staged.bytes);
+                // Note the image sent for this item, to free it in kitty
+                // when it leaves the screen
+                if let Some(transmit) = staged.render(image_rect, buf) {
+                    app.kitty_transmits.push(transmit);
+                    *app.kitty_bytes.entry(entry_path.clone()).or_default() += bytes;
+                    app.kitty_ids.entry(entry_path.clone()).or_default().push(id);
+                }
+                true
+            }
+            Look::Coming => return,
+            Look::Missing => false,
+        }
+    } else {
         let proto = if is_media {
             app.thumb_cache.get_mut(&app.picker, &entry_path, cols, rows, bg, dim)
         } else {
@@ -366,15 +403,10 @@ pub(crate) fn render_cell_image(
         };
         if let Some(proto) = proto {
             Clear.render(icon_rect, buf);
-            if let Some(c) = bg {
+            if let Some(c) = cell_bg {
                 Block::default().style(Style::default().bg(rgb(c))).render(icon_rect, buf);
             }
             StatefulImage::new().render(image_rect, buf, proto);
-            // Per-cell placeholders: overlays drawn later cover the image
-            // cell by cell instead of the image having to be hidden.
-            if app.picker.protocol_type() == ProtocolType::Kitty {
-                kitty::split_placeholder_rows(buf, image_rect, &mut app.kitty_transmits);
-            }
             true
         } else {
             false

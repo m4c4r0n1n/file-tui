@@ -268,7 +268,131 @@ fn is_not_found(e: &anyhow::Error) -> bool {
 
 /// Image thumbnail in-process with the image crate (no magick spawn).
 pub fn image_thumb(source: &Path) -> anyhow::Result<DynamicImage> {
-    Ok(image::open(source)?.thumbnail(256, 256))
+    let reader = image::ImageReader::open(source)?.with_guessed_format()?;
+    if reader.format() == Some(image::ImageFormat::Jpeg) {
+        let bytes = std::fs::read(source)?;
+        if let Some(img) = jpeg_coarse(&bytes).or_else(|| jpeg_small(&bytes)) {
+            return Ok(img);
+        }
+        return Ok(upright(image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?)?.thumbnail(256, 256));
+    }
+    Ok(upright(reader)?.thumbnail(256, 256))
+}
+
+/// The size `thumbnail(256, 256)` makes of an image this size.
+fn thumb_size(width: u32, height: u32) -> (u32, u32) {
+    let ratio = (256.0 / f64::from(width)).min(256.0 / f64::from(height));
+    let size = |n: u32| ((f64::from(n) * ratio).round() as u32).max(1);
+    (size(width), size(height))
+}
+
+/// The top left `src_w`×`src_h` pixels (not whole numbers) of an image,
+/// shrunk to `w`×`h`: each new pixel the average of the area it covers.
+/// A decoder that makes the picture small rounds its size up to whole
+/// pixels or blocks; shrinking all of that to the thumbnail's size would
+/// stretch it, by half a pixel at the far corner.
+fn shrink(img: &DynamicImage, src_w: f64, src_h: f64, w: u32, h: u32) -> DynamicImage {
+    let src = img.to_rgb8();
+    let (sw, sh) = (src.width() as usize, src.height() as usize);
+    let (w, h) = (w as usize, h as usize);
+    // For each new pixel: the old ones it covers, and how much of each
+    let spans = |extent: f64, len: usize, n: usize| -> Vec<Vec<(usize, f32)>> {
+        let extent = extent.clamp(1.0, len as f64);
+        let step = extent / n as f64;
+        (0..n).map(|i| {
+            let (from, to) = (i as f64 * step, ((i + 1) as f64 * step).min(extent));
+            let cover: Vec<(usize, f32)> = (from.floor() as usize..(to.ceil() as usize).min(len))
+                .map(|s| (s, (to.min(s as f64 + 1.0) - from.max(s as f64)).max(0.0) as f32))
+                .collect();
+            let total: f32 = cover.iter().map(|c| c.1).sum::<f32>().max(f32::EPSILON);
+            cover.into_iter().map(|(s, a)| (s, a / total)).collect()
+        }).collect()
+    };
+    let (across, down) = (spans(src_w, sw, w), spans(src_h, sh, h));
+    let raw = src.as_raw();
+    let mut rows = vec![0f32; w * sh * 3];
+    for y in 0..sh {
+        for (x, cover) in across.iter().enumerate() {
+            for &(s, a) in cover {
+                for c in 0..3 {
+                    rows[(y * w + x) * 3 + c] += f32::from(raw[(y * sw + s) * 3 + c]) * a;
+                }
+            }
+        }
+    }
+    let mut out = vec![0u8; w * h * 3];
+    for (y, cover) in down.iter().enumerate() {
+        for x in 0..w {
+            for c in 0..3 {
+                let v: f32 = cover.iter().map(|&(s, a)| rows[(s * w + x) * 3 + c] * a).sum();
+                out[(y * w + x) * 3 + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    DynamicImage::ImageRgb8(image::RgbImage::from_raw(w as u32, h as u32, out).expect("sized above"))
+}
+
+/// A big progressive JPEG's thumbnail from the coarse layer it stores
+/// first (see `jpeg_dc`): about a ninth of the time decoding it whole
+/// takes, for the same picture.
+fn jpeg_coarse(bytes: &[u8]) -> Option<DynamicImage> {
+    // An eighth is still twice the thumbnail's size, as sharp once shrunk
+    // as the whole picture would be
+    let small = super::jpeg_dc::decode(bytes, 4096)?;
+    let (w, h) = thumb_size(small.width, small.height);
+    // Its last blocks reach past the picture's edge: only the part in it
+    let mut img = shrink(&small.image, f64::from(small.width) / 8.0, f64::from(small.height) / 8.0, w, h);
+    if let Some(orientation) = small.orientation {
+        img.apply_orientation(orientation);
+    }
+    Some(img)
+}
+
+/// Any other JPEG's thumbnail, decoded at an eighth, a quarter or half its
+/// size: the smallest that's still about twice the thumbnail. Most of the
+/// work of making pixels (and a full-size photo's worth of memory) is
+/// skipped, and the thumbnail comes out as it would have.
+/// None for what this decoder doesn't do (CMYK, 16 bit): decoded whole.
+fn jpeg_small(bytes: &[u8]) -> Option<DynamicImage> {
+    use jpeg_decoder::PixelFormat;
+    let mut decoder = jpeg_decoder::Decoder::new(bytes);
+    decoder.read_info().ok()?;
+    let full = decoder.info()?;
+    // Smaller than a thumbnail: enlarged the way it always was
+    if full.width.max(full.height) < 256 {
+        return None;
+    }
+    let (thumb_w, thumb_h) = thumb_size(full.width.into(), full.height.into());
+    let (w, h) = decoder.scale(512, 512).ok()?;
+    let pixels = decoder.decode().ok()?;
+    let (w, h) = (w as u32, h as u32);
+    let img = match full.pixel_format {
+        PixelFormat::RGB24 => DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, pixels)?),
+        PixelFormat::L8 => DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, pixels)?),
+        _ => return None,
+    };
+    let by = f64::from((f32::from(full.width) / w as f32).round().max(1.0));
+    let mut img = shrink(&img, f64::from(full.width) / by, f64::from(full.height) / by, thumb_w, thumb_h);
+    if let Some(orientation) = decoder.exif_data().and_then(image::metadata::Orientation::from_exif_chunk) {
+        img.apply_orientation(orientation);
+    }
+    Some(img)
+}
+
+/// An image file's bytes as a thumbnail, the way up its EXIF orientation says.
+pub fn image_from_memory(bytes: &[u8]) -> anyhow::Result<DynamicImage> {
+    Ok(upright(image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?)?.thumbnail(256, 256))
+}
+
+/// Decode, turned (or mirrored) as the EXIF orientation says: cameras store
+/// a photo as the sensor saw it and tag which way is up.
+fn upright<R: std::io::BufRead + std::io::Seek>(reader: image::ImageReader<R>) -> anyhow::Result<DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = reader.into_decoder()?;
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+    Ok(img)
 }
 
 /// EPUB cover, read straight from the archive: the OPF's declared cover
@@ -304,7 +428,7 @@ pub fn epub_thumb(source: &Path) -> anyhow::Result<DynamicImage> {
         .ok_or_else(|| anyhow::anyhow!("no cover"))?;
 
     let name = resolve_href(&base, &percent_decode(&href));
-    Ok(image::load_from_memory(&read(&mut zip, &name)?)?.thumbnail(256, 256))
+    image_from_memory(&read(&mut zip, &name)?)
 }
 
 /// The opening tags named `name` (with or without a namespace prefix).
@@ -416,7 +540,7 @@ pub fn comic_thumb(source: &Path) -> anyhow::Result<DynamicImage> {
     let first = pages.first().ok_or_else(|| anyhow::anyhow!("no pages"))?;
     let mut buf = Vec::new();
     zip.by_name(first)?.take(64 << 20).read_to_end(&mut buf)?;
-    Ok(image::load_from_memory(&buf)?.thumbnail(256, 256))
+    image_from_memory(&buf)
 }
 
 /// First page of a PDF via poppler's pdftoppm.
@@ -442,6 +566,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn photos_turned_upright() {
+        // 40x20, red on the left, stored with EXIF orientation 6 (turn
+        // 90 degrees clockwise to view): upright it's 20x40, red on top
+        let img = image::RgbImage::from_fn(40, 20, |x, _| if x < 20 { image::Rgb([255, 0, 0]) } else { image::Rgb([0, 0, 255]) });
+        let mut jpeg = Vec::new();
+        DynamicImage::ImageRgb8(img).write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+        let tiff = [b"MM\0*\0\0\0\x08\0\x01".as_slice(), &[0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0], &[0, 0, 0, 0]].concat();
+        let exif = [b"Exif\0\0".as_slice(), &tiff].concat();
+        let app1 = [[0xFF, 0xE1].as_slice(), &((exif.len() + 2) as u16).to_be_bytes(), &exif].concat();
+        let tagged = [&jpeg[..2], &app1, &jpeg[2..]].concat();
+        let path = std::env::temp_dir().join(format!("fbt-exif-{}.jpg", std::process::id()));
+        std::fs::write(&path, &tagged).unwrap();
+        let thumb = image_thumb(&path).unwrap().to_rgb8();
+        let _ = std::fs::remove_file(&path);
+        // Scaled to fit 256: 128x256
+        assert_eq!(thumb.dimensions(), (128, 256));
+        let top = thumb.get_pixel(64, 30);
+        assert!(top[0] > 200 && top[2] < 60, "red on top, got {top:?}");
+        assert_eq!(image_from_memory(&tagged).unwrap().to_rgb8().dimensions(), (128, 256));
+    }
+
+    #[test]
     fn opf_parsing() {
         let opf = r#"<package><manifest>
             <opf:item id="c" href="images/My%20Cover.jpg" media-type="image/jpeg"/>
@@ -455,6 +601,3 @@ mod tests {
         assert_eq!(resolve_href("OEBPS/", &percent_decode("../images/My%20Cover.jpg")), "images/My Cover.jpg");
     }
 }
-
-
-

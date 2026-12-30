@@ -29,6 +29,11 @@ pub struct DirListing {
 }
 
 pub fn read_dir(path: &PathBuf, show_hidden: bool, folders_first: bool, sort: &SortState) -> anyhow::Result<DirListing> {
+    if !path.is_dir() && (crate::vfs::in_archive(path) || crate::phone::is_phone(path)) {
+        let mut entries = crate::vfs::read_dir(path, show_hidden)?;
+        sort_entries(&mut entries, folders_first, sort);
+        return Ok(DirListing { entries });
+    }
     let mut entries = Vec::new();
 
     for result in std::fs::read_dir(path)? {
@@ -67,27 +72,63 @@ pub fn read_dir(path: &PathBuf, show_hidden: bool, folders_first: bool, sort: &S
     Ok(DirListing { entries })
 }
 
+/// A name as its sort key: letters without case, and numbers by value, so
+/// file2 comes before file10 (each run of digits is led by its length).
+fn name_key(name: &str) -> String {
+    let lower = name.to_lowercase();
+    let mut key = String::with_capacity(lower.len() + 4);
+    let mut rest = lower.as_str();
+    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
+        key.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        let digits = rest[..end].trim_start_matches('0');
+        key.push(char::from(b'0' + digits.len().min(40) as u8));
+        key.push_str(digits);
+        rest = &rest[end..];
+    }
+    key.push_str(rest);
+    key
+}
+
+/// Sort a listing: by name (keys made once per entry, not per comparison),
+/// then by the field asked for, so equal sizes, dates or types stay in
+/// name order.
 pub fn sort_entries(entries: &mut [DirEntry], folders_first: bool, sort: &SortState) {
-    entries.sort_by(|a, b| {
-        if folders_first {
-            match (a.is_dir, b.is_dir) {
-                (true, false) => return std::cmp::Ordering::Less,
-                (false, true) => return std::cmp::Ordering::Greater,
-                _ => {}
-            }
-        }
-        let ord = match sort.field {
-            SortField::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            SortField::Size => a.size.unwrap_or(0).cmp(&b.size.unwrap_or(0)),
-            SortField::Modified => a.modified.cmp(&b.modified),
-            SortField::Created => a.created.cmp(&b.created),
-            SortField::Accessed => a.accessed.cmp(&b.accessed),
-            SortField::Type => {
-                let ext_a = a.path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-                let ext_b = b.path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-                ext_a.cmp(&ext_b)
-            }
+    entries.sort_by_cached_key(|e| name_key(&e.name));
+    match sort.field {
+        SortField::Name => {}
+        SortField::Size => entries.sort_by_key(|e| e.size.unwrap_or(0)),
+        SortField::Modified => entries.sort_by_key(|e| e.modified),
+        SortField::Created => entries.sort_by_key(|e| e.created),
+        SortField::Accessed => entries.sort_by_key(|e| e.accessed),
+        SortField::Type => entries.sort_by_cached_key(|e| {
+            e.path.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase()
+        }),
+    }
+    if !sort.ascending {
+        entries.reverse();
+    }
+    if folders_first {
+        entries.sort_by_key(|e| !e.is_dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_sort_naturally() {
+        let entry = |name: &str, size: u64| DirEntry {
+            path: name.into(), name: name.into(), is_dir: name.starts_with("dir"), size: Some(size), modified: None,
+            created: None, accessed: None, mime_type: None, is_symlink: false, depth: 0,
         };
-        if sort.ascending { ord } else { ord.reverse() }
-    });
+        let mut e = vec![entry("file10.txt", 1), entry("File2.txt", 1), entry("file1.txt", 5), entry("dir9", 0), entry("dir10", 0), entry("a007", 1), entry("a7b", 1)];
+        let names = |e: &[DirEntry]| e.iter().map(|e| e.name.clone()).collect::<Vec<_>>().join(" ");
+        sort_entries(&mut e, true, &SortState { field: SortField::Name, ascending: true });
+        assert_eq!(names(&e), "dir9 dir10 a007 a7b file1.txt File2.txt file10.txt");
+        sort_entries(&mut e, false, &SortState { field: SortField::Size, ascending: false });
+        assert_eq!(names(&e), "file1.txt file10.txt File2.txt a7b a007 dir10 dir9");
+    }
 }

@@ -12,4 +12,10 @@ Ctrl+D drags files out to other apps with ripdrag; text icons with F9, --text or
 text_only, and by default in terminals without images; Shift+F10 opens the
 context menu; fewer worker threads, smaller icon cache, no redraw while idle.
 
+Changed on 2026-12-30 (1.1.0), taken from file-browser-tui up to 1.7.1 and adjusted:
+archives open like folders; Android phones over USB; faster JPEG thumbnails, turned
+the way the camera was held; smoother scrolling; names sort naturally; a quoted %f in
+a custom action can no longer run a file's name. Also: file names from a phone and
+temporary files from an archive can't lead outside their folder.
+
 Licensed under the GNU General Public License v3.0 only. See LICENSE.

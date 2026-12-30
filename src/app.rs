@@ -269,6 +269,11 @@ pub struct App {
     pub dir_event_rx: mpsc::Receiver<DirEvent>,
     pub mount_event_rx: mpsc::Receiver<MountEvent>,
     kdeconnect_rx: mpsc::Receiver<Vec<KdeConnectDevice>>,
+    phone_rx: mpsc::Receiver<Vec<crate::phone::PhoneInfo>>,
+    /// Drives and mounts, as the mount watcher last sent them (`devices`
+    /// is these and the phones).
+    drives: Vec<DeviceEntry>,
+    phones: Vec<crate::phone::PhoneInfo>,
 
     /// Active search (results replace the listing while it has a query).
     pub search: Option<SearchState>,
@@ -412,6 +417,16 @@ pub struct App {
     /// Raw output written after ratatui flushes a frame (Kitty multicell
     /// text, which ratatui can't express).
     pub post_draw: Vec<String>,
+    /// Kitty image ids sent for each item's icon or thumbnail, freed when
+    /// it leaves the screen.
+    pub kitty_ids: HashMap<PathBuf, Vec<u32>>,
+    /// Bytes sent to kitty for each item's images.
+    pub kitty_bytes: HashMap<PathBuf, usize>,
+    /// Items off screen whose images kitty still holds, oldest first: back
+    /// on screen (scrolled back, the folder reopened) they cost nothing.
+    kitty_parked: std::collections::VecDeque<PathBuf>,
+    /// Ids to free after this frame.
+    pub kitty_free: Vec<u32>,
     /// Field backgrounds drawn under the text (see ui::underlay), by slot.
     pub underlays: HashMap<u32, crate::ui::underlay::Placed>,
     pub underlays_seen: std::collections::HashSet<u32>,
@@ -455,6 +470,10 @@ impl App {
         let dirstates = DirStates::load();
 
         let (kdeconnect_tx, kdeconnect_rx) = mpsc::channel();
+        let (phone_tx, phone_rx) = mpsc::channel();
+        if !cfg!(test) {
+            crate::phone::start(phone_tx);
+        }
         if config.kdeconnect {
             crate::user_actions::spawn_kdeconnect_watcher(kdeconnect_tx);
         }
@@ -532,6 +551,9 @@ impl App {
             dir_event_rx,
             mount_event_rx,
             kdeconnect_rx,
+            phone_rx,
+            drives: devices.clone(),
+            phones: Vec::new(),
             user_actions: Vec::new(),
             open_with: Vec::new(),
             search: None,
@@ -605,6 +627,10 @@ impl App {
             dirstates,
             kitty_transmits: Vec::new(),
             post_draw: Vec::new(),
+            kitty_ids: HashMap::new(),
+            kitty_bytes: HashMap::new(),
+            kitty_parked: std::collections::VecDeque::new(),
+            kitty_free: Vec::new(),
             underlays: HashMap::new(),
             underlays_seen: std::collections::HashSet::new(),
             underlays_alt: std::collections::HashSet::new(),
@@ -654,6 +680,11 @@ impl App {
         self.icons_grace_until = std::time::Instant::now() + std::time::Duration::from_millis(300);
 
         self.restore_mimes(&mut listing.entries);
+        if self.in_archive() {
+            for e in &listing.entries {
+                self.thumb_cache.skip(&e.path);
+            }
+        }
 
         self.listing_gen += 1;
         let old = std::mem::replace(&mut self.listing, listing);
@@ -948,6 +979,39 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send((dev.name.clone(), crate::fs::mounts::unmount(&dev, power_off)));
         });
+    }
+
+    fn list_devices(&mut self) {
+        self.devices = self.drives.iter().cloned()
+            .chain(self.phones.iter().map(DeviceEntry::phone))
+            .collect();
+    }
+
+    /// Open a device from the sidebar. A phone with one storage opens
+    /// straight into it.
+    pub fn open_device(&mut self, i: usize) {
+        let Some(dev) = self.devices.get(i).cloned() else { return; };
+        let path = PathBuf::from(&dev.path);
+        if dev.kind != crate::fs::mounts::MountKind::Phone {
+            if path.exists() {
+                self.navigate_to(path);
+            }
+            return;
+        }
+        match crate::phone::read_dir(&path) {
+            Ok(storages) if storages.len() == 1 => self.navigate_to(path.join(&storages[0].name)),
+            Ok(_) => self.navigate_to(path),
+            Err(e) => self.notify(format!("{}: {e}", dev.name)),
+        }
+    }
+
+    fn leave_unplugged_phone(&mut self) {
+        let plugged = |p: &std::path::Path| self.phones.iter().any(|phone| p.starts_with(phone.path()));
+        if !crate::phone::is_phone(&self.cwd) || plugged(&self.cwd) {
+            return;
+        }
+        self.notify("The phone was unplugged".into());
+        self.navigate_to(dirs::home_dir().unwrap_or_else(|| "/".into()));
     }
 
     /// Answer the conflict dialog and close it.
@@ -1509,13 +1573,13 @@ impl App {
         }
 
         // Thumbnails: what's on screen, then a couple of screens around it
-        // (nearest first, more below than above), then the visible
-        // folders' first items
+        // (nearest first, more below than above), then the rest of the
+        // folder and the visible folders' first items
         let entries = &self.listing.entries;
         let page = end - start;
         let media = |i: usize| {
             let e = &entries[i];
-            e.mime_type.as_deref().filter(|m| self.previews.covers(m)).map(|m| (e.path.as_path(), m))
+            e.mime_type.as_deref().filter(|m| self.previews.covers(m) && !self.thumb_cache.failed(&e.path)).map(|m| (e.path.as_path(), m))
         };
         let mut jobs: Vec<(&std::path::Path, &str, crate::thumbs::Priority)> = Vec::new();
         jobs.extend((start..end).filter_map(media).map(|(p, m)| (p, m, crate::thumbs::Priority::Visible)));
@@ -1526,6 +1590,21 @@ impl App {
             for i in below.by_ref().take(2).chain(above.next()) {
                 if let Some((p, m)) = media(i) {
                     jobs.push((p, m, crate::thumbs::Priority::Ahead));
+                }
+            }
+        }
+        // Then the rest of the folder, nearest first, for the disk cache
+        // only: scrolling a long folder meets thumbnails already made
+        // instead of waiting on each screen's worth
+        let far_below = (end + page * 2).min(entries.len())..entries.len();
+        let far_above = (0..start.saturating_sub(page)).rev();
+        let (mut far_below, mut far_above) = (far_below.peekable(), far_above.peekable());
+        let mut rest = 0;
+        while rest < 3000 && (far_below.peek().is_some() || far_above.peek().is_some()) {
+            for i in far_below.by_ref().take(2).chain(far_above.next()) {
+                rest += 1;
+                if let Some((p, m)) = media(i) {
+                    jobs.push((p, m, crate::thumbs::Priority::Depth));
                 }
             }
         }
@@ -1585,8 +1664,14 @@ impl App {
         while let Ok(children) = self.prefetch_rx.try_recv() {
             self.prefetch_children(children);
         }
+        if let Some(why) = self.fileops.refused.take() {
+            self.notify(why);
+        }
         for report in self.fileops.poll() {
             self.notify(report.message());
+            if crate::phone::is_phone(&self.cwd) {
+                self.reload_dir();
+            }
             if self.tabs.len() > 1 || self.split() {
                 self.reload_views();
             }
@@ -1629,9 +1714,21 @@ impl App {
             self.kdeconnect_devices = devices;
         }
 
-        if let Ok(ev) = self.mount_event_rx.try_recv() {
-            let MountEvent::Updated(devs) = ev;
-            self.devices = devs;
+        let drives = self.mount_event_rx.try_iter().last().map(|MountEvent::Updated(devs)| devs);
+        let phones = self.phone_rx.try_iter().last();
+        if drives.is_some() || phones.is_some() {
+            if let Some(d) = drives {
+                self.drives = d;
+            }
+            let unplugged = phones.as_ref().is_some_and(|p| p.len() < self.phones.len());
+            if let Some(p) = phones {
+                self.phones = p;
+            }
+            self.list_devices();
+            if unplugged {
+                self.leave_unplugged_phone();
+                self.with_other_pane(|a| a.leave_unplugged_phone());
+            }
         }
         while let Ok(notice) = self.job_rx.try_recv() {
             self.notify(notice);
@@ -1642,7 +1739,8 @@ impl App {
                 Err(e) => self.notify(format!("Couldn't unmount {name}: {e}")),
             }
             if let Ok(devs) = crate::fs::mounts::parse_mountinfo() {
-                self.devices = devs;
+                self.drives = devs;
+                self.list_devices();
             }
         }
 
@@ -1729,6 +1827,7 @@ impl App {
     /// flag for bulk changes), and invalidates the affected protocols so they
     /// re-transmit on their next render.
     pub fn kitty_frame_diff(&mut self) -> (Vec<Rect>, bool) {
+        const KITTY_PARK_BYTES: usize = 48 << 20;
         let mut deletions: Vec<(PathBuf, Rect)> = Vec::new();
 
         for (path, (rect, bg, dim)) in &self.prev_frame_images {
@@ -1748,6 +1847,10 @@ impl App {
         self.prev_frame_images = std::mem::take(&mut self.frame_images);
 
         if delete_all {
+            // Every protocol goes, so every image sent for one can be freed
+            self.kitty_free.extend(self.kitty_ids.drain().flat_map(|(_, ids)| ids));
+            self.kitty_bytes.clear();
+            self.kitty_parked.clear();
             // Deleted along with everything else; re-placed next frame
             self.underlays.clear();
             self.band_uploaded = None;
@@ -1758,28 +1861,96 @@ impl App {
             return (Vec::new(), true);
         }
 
+        // Gone from the screen: kitty keeps the images a while, so scrolling
+        // back (or reopening the folder) shows them without sending them
+        // again; freed oldest first past the budget. Freed at once, a quick
+        // scroll up and down sent the same megabytes over and over, enough
+        // load on kitty to blink the sidebar's icons
         for (path, _) in &deletions {
-            self.icon_cache.invalidate(path);
-            self.thumb_cache.invalidate(path);
+            self.kitty_parked.retain(|p| p != path);
+            self.kitty_parked.push_back(path.clone());
+        }
+        if !self.kitty_parked.is_empty() {
+            let shown = &self.prev_frame_images;
+            self.kitty_parked.retain(|p| !shown.contains_key(p));
+        }
+        let mut parked: usize = self.kitty_parked.iter().filter_map(|p| self.kitty_bytes.get(p)).sum();
+        while parked > KITTY_PARK_BYTES && let Some(path) = self.kitty_parked.pop_front() {
+            parked -= self.kitty_bytes.remove(&path).unwrap_or(0);
+            self.icon_cache.invalidate(&path);
+            self.thumb_cache.invalidate(&path);
+            if let Some(ids) = self.kitty_ids.remove(&path) {
+                self.kitty_free.extend(ids);
+            }
         }
         (deletions.into_iter().map(|(_, r)| r).collect(), false)
     }
 
-    pub fn open_selected(&self) {
-        if let Some(idx) = self.selection
-            && let Some(entry) = self.listing.entries.get(idx) {
-                if entry.is_dir { return; }
-                crate::launch::detach(std::process::Command::new("xdg-open").arg(&entry.path));
+    /// Showing a folder inside an archive (or the archive's top).
+    pub fn in_archive(&self) -> bool {
+        crate::vfs::in_archive(&self.cwd)
+    }
+
+    /// Nothing can change inside an archive: say so, and true, if `dir` is in one.
+    pub fn refuse_read_only(&mut self, dir: &std::path::Path) -> bool {
+        let inside = crate::vfs::in_archive(dir);
+        if inside {
+            self.notify("Archives open read-only: their contents can't be changed".into());
+        }
+        inside
+    }
+
+    /// Unpack files in an archive for another app to take (a drag, the
+    /// clipboard) to where `vfs::unpacked_path` said they'd be.
+    pub fn unpack_in_background(&self, paths: &[PathBuf]) {
+        // Not whole folders off a phone: a camera folder could be gigabytes
+        let on_phone_dir = |p: &PathBuf| crate::phone::is_phone(p) && self.listing.entries.iter().any(|e| &e.path == p && e.is_dir);
+        let paths: Vec<PathBuf> = paths.iter().filter(|p| crate::vfs::is_virtual(p) && !on_phone_dir(p)).cloned().collect();
+        if paths.is_empty() {
+            return;
+        }
+        let tx = self.job_tx.clone();
+        std::thread::spawn(move || {
+            for p in paths {
+                if let Err(e) = crate::vfs::materialize(&p) {
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let _ = tx.send(format!("Couldn't unpack {name}: {e}"));
+                }
             }
+        });
+    }
+
+    /// Open with the default app; a file in an archive is unpacked first.
+    pub fn open_file(&mut self, path: &std::path::Path) {
+        if !crate::vfs::is_virtual(path) {
+            crate::launch::detach(std::process::Command::new("xdg-open").arg(path));
+            return;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.notify(format!("Unpacking {name}\u{2026}"));
+        let path = path.to_path_buf();
+        let tx = self.job_tx.clone();
+        std::thread::spawn(move || {
+            let msg = match crate::vfs::materialize(&path) {
+                Ok(real) => {
+                    crate::launch::detach(std::process::Command::new("xdg-open").arg(&real));
+                    None
+                }
+                Err(e) => Some(format!("Couldn't unpack {name}: {e}")),
+            };
+            if let Some(msg) = msg {
+                let _ = tx.send(msg);
+            }
+        });
     }
 
     pub fn enter_selected(&mut self) {
         if let Some(idx) = self.selection
             && let Some(entry) = self.listing.entries.get(idx).cloned() {
-                if entry.is_dir {
+                if entry.is_dir || crate::vfs::browsable(&entry.path) {
                     self.navigate_to(entry.path);
                 } else {
-                    crate::launch::detach(std::process::Command::new("xdg-open").arg(&entry.path));
+                    self.open_file(&entry.path);
                 }
             }
     }
@@ -1996,6 +2167,27 @@ impl App {
         }
 
         let new_path = entry.path.with_file_name(name);
+        if crate::phone::is_phone(&entry.path) {
+            // It answers one thing at a time: asking now would hold the
+            // window until the file being copied is through
+            if crate::phone::busy() {
+                self.notify("The phone is busy copying: rename when that's done".into());
+                return;
+            }
+            if !matches!(crate::phone::stat(&new_path), Ok(None)) {
+                state.invalid = true;
+                return;
+            }
+            if let Err(e) = crate::phone::rename(&entry.path, name) {
+                state.invalid = true;
+                self.notify(format!("Couldn't rename: {e}"));
+                return;
+            }
+            self.rename_state = None;
+            self.reload_dir();
+            self.selection = self.listing.entries.iter().position(|e| e.path == new_path);
+            return;
+        }
         if let Ok(target) = std::fs::symlink_metadata(&new_path) {
             // Allow case-only renames on case-insensitive filesystems, where
             // the "existing" target is the entry itself.

@@ -7,7 +7,7 @@ use crate::{
     search::{SearchMode, SearchScope},
     actions,
     app::{App, TOPBAR_H, ViewMode},
-    events::{ClickKind, ClipOp, ConfirmDeleteState, DragState, DRAG_THRESHOLD},
+    events::{ClickKind, ClipOp, DragState, DRAG_THRESHOLD},
     ui::{
         compact::{COMPACT_CELL_H, compact_cell_w},
         grid::{cell_at_pos, details_row_at_pos},
@@ -442,17 +442,7 @@ fn run_action(app: &mut App, action: Action) -> bool {
         }
         Action::Delete => {
             let paths = actions::selected_paths(app);
-            if !paths.is_empty() {
-                let display_name = if paths.len() == 1 {
-                    paths[0].file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("this item")
-                        .to_string()
-                } else {
-                    format!("{} items", paths.len())
-                };
-                app.confirm_delete = Some(ConfirmDeleteState { paths, display_name });
-            }
+            actions::confirm_delete(app, paths);
         }
         Action::Properties => actions::execute(app, MenuAction::Properties, target),
         Action::OpenTerminal => actions::execute(app, MenuAction::OpenTerminal, MenuTarget::Empty),
@@ -644,21 +634,14 @@ pub fn handle_mouse(app: &mut App, ev: MouseEvent) {
                 return;
             }
             if let Some(target) = sidebar::target_at(app, col, row) {
-                let path = match target {
+                match target {
                     // Opens on release, unless it turns into a reorder drag
                     crate::events::SidebarTarget::Place(i) => {
                         app.place_drag = Some(crate::events::PlaceDrag { from: i, origin_row: row, active: false, target: None });
-                        None
                     }
-                    crate::events::SidebarTarget::Device(i) =>
-                        app.devices.get(i).map(|d| std::path::PathBuf::from(&d.path)),
-                    crate::events::SidebarTarget::Phone(i) => {
-                        app.open_phone(i);
-                        None
-                    }
-                };
-                if let Some(path) = path
-                    && path.exists() { app.navigate_to(path); }
+                    crate::events::SidebarTarget::Device(i) => app.open_device(i),
+                    crate::events::SidebarTarget::Phone(i) => app.open_phone(i),
+                }
                 return;
             }
             if sidebar::contains(app, col, row) { return; }
@@ -736,7 +719,7 @@ pub fn handle_mouse(app: &mut App, ev: MouseEvent) {
                             let path = entry.path.clone();
                             app.navigate_to(path);
                         } else {
-                            app.open_selected();
+                            app.enter_selected();
                         }
                     }
                 }

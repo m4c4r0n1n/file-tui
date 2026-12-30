@@ -16,6 +16,8 @@ pub enum MountKind {
     Media,
     /// A user FUSE mount (sshfs, rclone, gocryptfs, ...).
     Fuse,
+    /// A phone on a USB cable, spoken to over MTP (`crate::phone`).
+    Phone,
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +36,11 @@ impl DeviceEntry {
         Self::with_kind(name, path, MountKind::Root, String::new())
     }
 
+    /// A phone plugged in by USB, at its folder under /mtp.
+    pub fn phone(p: &crate::phone::PhoneInfo) -> Self {
+        Self { name: p.name.clone(), path: p.path().to_string_lossy().into_owned(), usage: p.usage, kind: MountKind::Phone, source: String::new() }
+    }
+
     fn with_kind(name: String, path: String, kind: MountKind, source: String) -> Self {
         let usage = nix::sys::statvfs::statvfs(path.as_str()).ok().and_then(|st| {
             let total = st.blocks() as f64;
@@ -43,7 +50,7 @@ impl DeviceEntry {
     }
 
     pub fn can_unmount(&self) -> bool {
-        self.kind != MountKind::Root
+        !matches!(self.kind, MountKind::Root | MountKind::Phone)
     }
 
     /// Theme icon for the sidebar.
@@ -52,6 +59,7 @@ impl DeviceEntry {
             MountKind::Root => "drive-harddisk-root",
             MountKind::Media => "drive-removable-media",
             MountKind::Fuse => "folder-remote",
+            MountKind::Phone => "smartphone",
         }
     }
 }
@@ -75,6 +83,7 @@ pub fn unmount(dev: &DeviceEntry, power_off: bool) -> Result<(), String> {
     };
     match dev.kind {
         MountKind::Root => Err("the root filesystem can't be unmounted".into()),
+        MountKind::Phone => Err("not mounted from here".into()),
         MountKind::Fuse => run("fusermount3", &["-u", &dev.path])
             .or_else(|_| run("fusermount", &["-u", &dev.path]))
             .or_else(|e| run("umount", &[&dev.path]).map_err(|_| e)),

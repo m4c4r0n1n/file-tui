@@ -34,7 +34,11 @@ pub fn execute(app: &mut App, action: MenuAction, target: MenuTarget) {
 
         MenuAction::OpenWith(i) => {
             if let Some(desktop_app) = app.open_with.get(i).cloned() {
-                crate::apps::launch(&desktop_app, &action_paths(app, target), &terminal_bin(app));
+                let paths: Result<Vec<PathBuf>, String> = action_paths(app, target).iter().map(|p| crate::vfs::materialize(p)).collect();
+                match paths {
+                    Ok(paths) => crate::apps::launch(&desktop_app, &paths, &terminal_bin(app)),
+                    Err(e) => app.notify(format!("Couldn't unpack: {e}")),
+                }
             }
         }
 
@@ -86,6 +90,10 @@ pub fn execute(app: &mut App, action: MenuAction, target: MenuTarget) {
 
         MenuAction::Trash => {
             let paths = action_paths(app, target);
+            if paths.iter().any(|p| crate::phone::is_phone(p)) {
+                confirm_delete(app, paths);
+                return;
+            }
             app.fileops.trash(paths);
             app.selection = None;
             app.multi_selection.clear();
@@ -255,8 +263,10 @@ pub fn clip_selection(app: &mut App, op: ClipOp) {
     if paths.is_empty() {
         return;
     }
-    // Also on the system clipboard, so other apps can paste the files
-    let list: String = paths.iter().map(|p| crate::thumbs::file_uri(p) + "\r\n").collect();
+    // Also on the system clipboard, so other apps can paste the files (ones
+    // in an archive where they're being unpacked to)
+    app.unpack_in_background(&paths);
+    let list: String = paths.iter().map(|p| crate::thumbs::file_uri(&crate::vfs::unpacked_path(p)) + "\r\n").collect();
     crate::clipboard::write(Some("text/uri-list"), list.as_bytes());
     let n = paths.len();
     let what = if n == 1 { "1 item".to_string() } else { format!("{n} items") };
@@ -282,7 +292,7 @@ pub fn paste_clipboard(app: &mut App, dest: &Path) {
         types.is_empty()
             || crate::clipboard::read(Some("text/uri-list"))
                 .map(|l| crate::dnd::parse_uri_list(&String::from_utf8_lossy(&l)))
-                .is_some_and(|paths| paths == clip.paths)
+                .is_some_and(|paths| paths.iter().eq(clip.paths.iter().map(|p| crate::vfs::unpacked_path(p)).collect::<Vec<_>>().iter()))
     });
     if !ours {
         app.clipboard = None;
@@ -363,9 +373,15 @@ pub fn commit_name_prompt(app: &mut App) {
     };
     let name = name.as_str();
     let path = state.dest.join(name);
+    let on_phone = crate::phone::is_phone(&path);
+    if on_phone && crate::phone::busy() {
+        app.notify("The phone is busy copying: try again when that's done".into());
+        return;
+    }
+    let taken = if on_phone { !matches!(crate::phone::stat(&path), Ok(None)) } else { path.symlink_metadata().is_ok() };
     let error = if name.is_empty() || name.contains('/') || name == "." || name == ".." {
         Some(format!("\"{name}\" is not a valid name"))
-    } else if path.symlink_metadata().is_ok() {
+    } else if taken {
         Some(format!("\"{name}\" already exists here"))
     } else {
         None
@@ -380,10 +396,14 @@ pub fn commit_name_prompt(app: &mut App) {
         PromptKind::NewFile => format!("new file {name}"),
         PromptKind::Paste(_) => format!("pasted {name}"),
     };
-    let result = match &state.kind {
-        PromptKind::NewFolder => std::fs::create_dir(&path),
-        PromptKind::NewFile => std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map(|_| ()),
-        PromptKind::Paste(data) => std::fs::write(&path, data),
+    let result = if on_phone {
+        create_on_phone(&path, &state.kind)
+    } else {
+        match &state.kind {
+            PromptKind::NewFolder => std::fs::create_dir(&path),
+            PromptKind::NewFile => std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map(|_| ()),
+            PromptKind::Paste(data) => std::fs::write(&path, data),
+        }
     };
     if let Err(e) = result {
         tracing::error!("create {}: {e}", path.display());
@@ -392,7 +412,9 @@ pub fn commit_name_prompt(app: &mut App) {
         return;
     }
     app.name_prompt = None;
-    app.remember_undo(state_kind_label, vec![crate::fileops::Undo::Created(path.clone())]);
+    if !on_phone {
+        app.remember_undo(state_kind_label, vec![crate::fileops::Undo::Created(path.clone())]);
+    }
     if path.parent() == Some(app.cwd.as_path()) {
         app.reload_dir();
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -435,10 +457,30 @@ fn base64_encode(data: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 
 fn start_rename(app: &mut App, idx: usize) {
+    if app.refuse_read_only(&app.cwd.clone()) {
+        return;
+    }
     if let Some(entry) = app.listing.entries.get(idx) {
         app.rename_state = Some(RenameState::new(idx, &entry.name.clone()));
         app.selection = Some(idx);
     }
+}
+
+/// New Folder, New File or a paste on a phone: a file is written here
+/// first, then uploaded.
+fn create_on_phone(path: &Path, kind: &crate::events::PromptKind) -> std::io::Result<()> {
+    use crate::events::PromptKind;
+    let data: &[u8] = match kind {
+        PromptKind::NewFolder => return crate::phone::mkdir(path).map_err(std::io::Error::other),
+        PromptKind::NewFile => &[],
+        PromptKind::Paste(data) => data,
+    };
+    let dir = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
+    let tmp = dir.join(format!("file-tui-new-{}", std::process::id()));
+    std::fs::write(&tmp, data)?;
+    let r = crate::phone::upload_now(&tmp, path).map_err(std::io::Error::other);
+    let _ = std::fs::remove_file(&tmp);
+    r
 }
 
 pub fn rename_selection(app: &mut App) {
@@ -461,7 +503,8 @@ pub fn confirm_delete(app: &mut App, paths: Vec<PathBuf>) {
 
 pub fn trash_selection(app: &mut App) {
     let paths = selected_paths(app);
-    if crate::fileops::in_trash(&app.cwd) {
+    // Phones have no trash: ask, as for deleting for good
+    if crate::fileops::in_trash(&app.cwd) || paths.iter().any(|p| crate::phone::is_phone(p)) {
         confirm_delete(app, paths);
         return;
     }
@@ -495,6 +538,9 @@ fn unique_name(dir: &Path, base: &str) -> PathBuf {
 
 /// Ask for the new folder's or file's name (created on confirming).
 fn create_new(app: &mut App, is_dir: bool) {
+    if app.refuse_read_only(&app.cwd.clone()) {
+        return;
+    }
     let base = if is_dir { "New Folder" } else { "New File" };
     let suggestion = unique_name(&app.cwd, base);
     let name = suggestion.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -506,6 +552,9 @@ fn create_new(app: &mut App, is_dir: bool) {
 fn compress(app: &mut App, target: MenuTarget, targz: bool) {
     let Some(src) = target_path(app, target) else { return; };
     let Some(parent) = src.parent().map(|p| p.to_path_buf()) else { return; };
+    if app.refuse_read_only(&parent) {
+        return;
+    }
     let Some(name) = src.file_name().map(|n| n.to_string_lossy().to_string()) else { return; };
 
     if targz {
